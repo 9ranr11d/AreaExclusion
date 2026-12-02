@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.Linq;
 using HarmonyLib;
 using RimWorld;
+using Unity.Collections;
 using UnityEngine;
 using Verse;
 
@@ -43,6 +44,15 @@ namespace AreaExclusion
 
         public IEnumerable<Area> Sources => allowed == null ? excluded : excluded.Prepend(allowed);
 
+        // 길찾기 추가 비용 격자. 경로 요청이 처음 올 때 만든다. 요청 캐시 키(MapGridRequest)에 customizer 가
+        // 참조 비교로 들어가므로 합성 구역 하나당 객체 하나를 계속 재사용해야 한다.
+        private ExclusionCostGrid costGrid;
+
+        public ExclusionCostGrid CostGrid => costGrid ?? (costGrid = new ExclusionCostGrid(this));
+
+        // 합성 구역이 AreaManager 에서 빠질 때. 격자 메모리는 진행 중인 길찾기 잡이 읽고 있을 수 있어 여기서 풀지 않는다
+        public void Retire() => costGrid?.Retire();
+
         private bool Compute(int index)
         {
             if (allowed != null && !allowed[index])
@@ -64,6 +74,7 @@ namespace AreaExclusion
         {
             int index = Map.cellIndices.CellToIndex(c);
             this[index] = Compute(index);
+            costGrid?.MarkDirty();
         }
 
         public void RecomputeAll()
@@ -73,6 +84,131 @@ namespace AreaExclusion
             {
                 this[i] = Compute(i);
             }
+            costGrid?.MarkDirty();
+        }
+    }
+
+    // 제외 구역 칸에만 얹는 길찾기 추가 비용 (PathRequest.IPathGridCustomizer).
+    //
+    // 바닐라는 허가 구역 밖 칸에 +600 만 더해서(PathGridJob.Cost_OutsideAllowedArea) 우회로가 충분히 길면
+    // 제외 구역을 그대로 가로지른다. 여기서 제외 구역 칸에 큰 비용을 더해 사실상 벽으로 만든다.
+    //
+    // 스레드 규칙: GetOffsetGrid 는 PathFinderMapData.ParameterizeGridJob 이 메인 스레드에서 부르고, 돌려준
+    // NativeArray 는 Burst 잡(PathGridJob)이 워커 스레드에서 다음 ForceCompleteScheduledJobs 까지 읽는다.
+    // 그래서 (1) 격자를 고치는 건 GetOffsetGrid 안에서만 — PathFinderTick·FindPathNow 둘 다 그 직전에 잡을
+    // 전부 끝내고, 같은 틱에 두 번째로 불릴 땐 dirty 가 이미 내려가 있어 다시 쓰지 않는다. 구역 칸이 바뀌는
+    // 시점(Area.Set)에 바로 쓰면 돌고 있는 잡과 겹친다. (2) 메모리는 그 맵의 PathFinder 가 Dispose 될 때
+    // (잡을 전부 끝낸 뒤)나 게임을 새로 불러올 때만 푼다.
+    public class ExclusionCostGrid : PathRequest.IPathGridCustomizer
+    {
+        // 제외 구역 칸 하나의 추가 비용. 근거:
+        // - PathGridJob 은 custom 값이 10000 이상이면 통행 불가로 보고, PathFinderJob 은 칸의 **합계** 비용이
+        //   10000 이상이어도 통행 불가로 본다. 통행 불가가 되면 제외 구역 안에 서 있는 정착민이 못 나오고
+        //   강제 명령·구조 등으로 안에 들어가야 할 때 "경로 없음" 이 되므로 합계가 10000 을 넘으면 안 된다.
+        // - 같은 칸에 같이 붙을 수 있는 비용: 허가 구역 밖 600 + 아군 함정 800 + 위험 300 + 지형·물건 수백
+        //   + 건설 중 400 ≈ 2500 안팎. 2000 이면 합계 4500 안팎이라 여유가 넉넉하다.
+        // - 평지 한 칸이 13 이므로 제외 칸 하나(2000+600)가 우회 약 200칸과 맞먹는다(바닐라는 약 46칸).
+        //   4000(약 350칸)으로 했다가 2000 으로 낮춤(2026-12-02, 사용자): 우회 거리는 이 정도면 충분하고,
+        //   값이 클수록 우회로가 길거나 없을 때 길찾기가 탐색하는 칸이 늘어 무거워진다.
+        public const ushort ExcludedCellCost = 2000;
+
+        private static NativeArray<ushort> empty;
+
+        private readonly Area_Excluded composite;
+        private NativeArray<ushort> grid;
+        private bool dirty = true;
+        private bool retired;
+        private bool disposed;
+
+        public Map Map => composite.Map;
+
+        public ExclusionCostGrid(Area_Excluded composite)
+        {
+            this.composite = composite;
+            grid = new NativeArray<ushort>(composite.Map.cellIndices.NumGridCells, Allocator.Persistent);
+            ExclusionCostGrids.Register(this);
+        }
+
+        public void MarkDirty() => dirty = true;
+
+        // 원본 구역이 지워진 뒤에는 다시 계산하지 않는다. 대기 중인 요청은 마지막 격자를 그대로 쓴다
+        public void Retire() => retired = true;
+
+        public NativeArray<ushort> GetOffsetGrid()
+        {
+            if (disposed)
+            {
+                // 길이 0 이면 PathGridJob 이 custom 을 건너뛴다 (바닐라의 emptyUShortGrid 와 같은 취급)
+                if (!empty.IsCreated)
+                {
+                    empty = new NativeArray<ushort>(0, Allocator.Persistent);
+                }
+                return empty;
+            }
+            if (dirty && !retired)
+            {
+                Rebuild();
+            }
+            return grid;
+        }
+
+        private void Rebuild()
+        {
+            dirty = false;
+            List<Area> excluded = composite.excluded;
+            int count = grid.Length;
+            for (int i = 0; i < count; i++)
+            {
+                ushort cost = 0;
+                for (int j = 0; j < excluded.Count; j++)
+                {
+                    if (excluded[j][i])
+                    {
+                        cost = ExcludedCellCost;
+                        break;
+                    }
+                }
+                grid[i] = cost;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (!disposed)
+            {
+                disposed = true;
+                grid.Dispose();
+            }
+        }
+    }
+
+    // 만든 비용 격자 전부. NativeArray 는 GC 가 안 치우므로 풀 시점을 여기서 챙긴다.
+    public static class ExclusionCostGrids
+    {
+        private static readonly List<ExclusionCostGrid> all = new List<ExclusionCostGrid>();
+
+        public static void Register(ExclusionCostGrid grid) => all.Add(grid);
+
+        // PathFinder.Dispose 뒤 — 그 맵의 잡은 전부 끝났다
+        public static void DisposeFor(Map map)
+        {
+            for (int i = all.Count - 1; i >= 0; i--)
+            {
+                if (all[i].Map == map)
+                {
+                    all[i].Dispose();
+                    all.RemoveAt(i);
+                }
+            }
+        }
+
+        public static void Reset()
+        {
+            foreach (ExclusionCostGrid grid in all)
+            {
+                grid.Dispose();
+            }
+            all.Clear();
         }
     }
 
@@ -165,6 +301,7 @@ namespace AreaExclusion
 
         private static void Remove(Area_Excluded comp)
         {
+            comp.Retire();
             comp.Map.areaManager.AllAreas.Remove(comp);
             if (byMap.TryGetValue(comp.Map, out var dict))
             {

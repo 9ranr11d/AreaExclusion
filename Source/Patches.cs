@@ -138,6 +138,7 @@ namespace AreaExclusion
         {
             Exclusions.Reset();
             CompositeAreas.Reset();
+            ExclusionCostGrids.Reset();
         }
     }
 
@@ -148,7 +149,43 @@ namespace AreaExclusion
         {
             Exclusions.Reset();
             CompositeAreas.Reset();
+            ExclusionCostGrids.Reset();
         }
+    }
+
+    // 제외 구역 칸에 길찾기 추가 비용을 얹는다 (ExclusionCostGrid 주석 참고). 모든 경로 요청이 이 오버로드를 거친다
+    // (정착민 이동 Pawn_PathFollower, FindPathNow 포함).
+    //
+    // 붙이는 조건은 "요청의 허가 구역이 우리 합성 구역일 때" 하나다. PathRequest 생성자가 area 를
+    // PathUtility.GetAllowedArea(pawn) 로 채우는데, 이 함수가 소집(Drafted) 중이거나 금지를 안 따르는 폰
+    // (정신 이상 등)에는 null 을 준다 — 즉 바닐라의 허가 구역 밖 +600 도 소집 중에는 안 붙는다. 같은 규칙을
+    // 따라 소집 중에는 제외 구역 비용도 안 붙는다 (직접 조종하는 전투 이동을 막으면 안 된다).
+    // 제외가 허가를 전부 덮어 무시되는 경우도 area 가 합성 구역이 아니라서 자연히 빠진다.
+    [HarmonyPatch(typeof(PathFinder), nameof(PathFinder.CreateRequest), new[]
+    {
+        typeof(IntVec3), typeof(LocalTargetInfo), typeof(IntVec3?), typeof(TraverseParms), typeof(PathFinderCostTuning?),
+        typeof(Verse.AI.PathEndMode), typeof(Pawn), typeof(PathRequest.IPathGridCustomizer)
+    })]
+    public static class Patch_PathFinder_CreateRequest
+    {
+        public static void Postfix(PathRequest __result)
+        {
+            // 다른 customizer 가 이미 있으면(돌파 격자·도로 생성 등) 건드리지 않는다
+            if (__result != null && __result.customizer == null && __result.area is Area_Excluded composite)
+            {
+                __result.customizer = composite.CostGrid;
+            }
+        }
+    }
+
+    // 맵의 길찾기가 정리될 때(잡을 전부 끝낸 뒤) 그 맵의 비용 격자 메모리를 푼다
+    [HarmonyPatch(typeof(PathFinder), nameof(PathFinder.Dispose))]
+    public static class Patch_PathFinder_Dispose
+    {
+        private static readonly AccessTools.FieldRef<PathFinder, Map> mapRef =
+            AccessTools.FieldRefAccess<PathFinder, Map>("map");
+
+        public static void Postfix(PathFinder __instance) => ExclusionCostGrids.DisposeFor(mapRef(__instance));
     }
 
     // 정보창의 허가 구역 막대 라벨에 제외 구역을 붙인다

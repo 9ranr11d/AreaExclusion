@@ -10,7 +10,7 @@ namespace AreaExclusion
     {
         static HarmonyInit()
         {
-            new Harmony("9ranr11d.AreaExclusion").PatchAll();
+            new Harmony("9ranr11d.AreaExclusion").PatchAll(System.Reflection.Assembly.GetExecutingAssembly());
         }
     }
 

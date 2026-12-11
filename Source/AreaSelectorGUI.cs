@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using HarmonyLib;
 using RimWorld;
 using UnityEngine;
@@ -85,7 +86,12 @@ namespace AreaExclusion
                         drag = DragMode.None;
                         if (area == null)
                         {
-                            if (Exclusions.ClearAll(p))
+                            bool cleared = false;
+                            foreach (Pawn t in Targets(p))
+                            {
+                                cleared |= Exclusions.ClearAll(t);
+                            }
+                            if (cleared)
                             {
                                 SoundDefOf.Checkbox_TurnedOff.PlayOneShotOnCamera();
                             }
@@ -106,21 +112,38 @@ namespace AreaExclusion
                     case DragMode.Allow:
                         if (current != area)
                         {
-                            p.playerSettings.AreaRestrictionInPawnCurrentMap = area;
+                            // 선택 전원에 같은 허가 구역(다른 맵 폰은 그 맵 구역이 아니므로 건너뜀. "제한 없음"은 모두)
+                            foreach (Pawn t in Targets(p))
+                            {
+                                if (area == null || t.MapHeld == area.Map)
+                                {
+                                    t.playerSettings.AreaRestrictionInPawnCurrentMap = area;
+                                }
+                            }
                             SoundDefOf.Designate_DragStandard_Changed_NoCam.PlayOneShotOnCamera();
                         }
                         break;
                     case DragMode.Exclude:
                         if (area != null && area != current && !excluded)
                         {
-                            Exclusions.SetExcluded(p, area, true);
+                            foreach (Pawn t in Targets(p))
+                            {
+                                // 그 폰의 허가 구역 자체는 제외할 수 없다(클릭한 폰과 같은 규칙)
+                                if (t.MapHeld == area.Map && t.playerSettings.AreaRestrictionInPawnCurrentMap != area)
+                                {
+                                    Exclusions.SetExcluded(t, area, true);
+                                }
+                            }
                             SoundDefOf.Checkbox_TurnedOn.PlayOneShotOnCamera();
                         }
                         break;
                     case DragMode.Unexclude:
                         if (excluded)
                         {
-                            Exclusions.SetExcluded(p, area, false);
+                            foreach (Pawn t in Targets(p))
+                            {
+                                Exclusions.SetExcluded(t, area, false);
+                            }
                             SoundDefOf.Checkbox_TurnedOff.PlayOneShotOnCamera();
                         }
                         break;
@@ -134,6 +157,32 @@ namespace AreaExclusion
             }
             tip += "\n\n" + (area == null ? "AreaExclusion_TipClear" : "AreaExclusion_Tip").Translate();
             TooltipHandler.TipRegion(rect, tip);
+        }
+
+        // 구역 조작(허가 구역 지정·제외)을 받을 폰들. 클릭한 폰이 선택돼 있고 둘 이상 골랐으면 선택된 정착민 전원(구역을 쓰는 폰만),
+        // 아니면 클릭한 폰 하나 — 선택과 무관한 행을 누르면 예전처럼 그 폰만 바뀐다.
+        // 방향(제외/해제)은 클릭한 폰의 상태로 정해지고, 다른 폰은 이미 그 상태면 그대로 둔다(SetExcluded 가 같은 값은 무시).
+        private static readonly List<Pawn> targets = new List<Pawn>();
+
+        private static List<Pawn> Targets(Pawn p)
+        {
+            targets.Clear();
+            Selector sel = Find.Selector;
+            if (sel != null && sel.NumSelected > 1 && sel.IsSelected(p))
+            {
+                foreach (object o in sel.SelectedObjectsListForReading)
+                {
+                    if (o is Pawn t && t.playerSettings != null && t.playerSettings.SupportsAllowedAreas)
+                    {
+                        targets.Add(t);
+                    }
+                }
+            }
+            if (!targets.Contains(p))
+            {
+                targets.Add(p);
+            }
+            return targets;
         }
     }
 }

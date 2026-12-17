@@ -107,7 +107,16 @@ namespace AreaExclusion
                         }
                     }
                 }
-                switch (drag)
+                // 칠하기는 이 칸에서 막 누른 순간(MouseDown)과 누른 채 끄는 중(MouseDrag)에만.
+                // 예전엔 Repaint 마다 drag 상태만 보고 적용해서, 상태가 남으면 칸 위에 마우스만 올려도
+                // 선택 전원의 허가 구역이 바뀌었다(2026-12-17 사용자 보고: 여러 명 선택 후 구역이 주거구역으로 바뀜)
+                EventType et = Event.current.type;
+                bool paintEvent = et == EventType.MouseDown || et == EventType.MouseDrag;
+                if (!paintEvent || Event.current.button != 0)
+                {
+                    // 그리기만
+                }
+                else switch (drag)
                 {
                     case DragMode.Allow:
                         if (current != area)
